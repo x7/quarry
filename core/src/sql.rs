@@ -59,7 +59,7 @@ impl Dialect {
             None => return "NULL".into(),
         };
 
-        if kind.numeric() && v.trim().parse::<f64>().is_ok() {
+        if kind.numeric() && v.trim().parse::<f64>().is_ok_and(f64::is_finite) {
             return v.trim().to_string();
         }
 
@@ -383,6 +383,8 @@ mod tests {
         assert_eq!(Dialect::POSTGRES.literal(&Some("12".into()), Kind::Int), "12");
         assert_eq!(Dialect::POSTGRES.literal(&Some("x1".into()), Kind::Int), "'x1'");
         assert_eq!(Dialect::POSTGRES.literal(&None, Kind::Text), "NULL");
+        assert_eq!(Dialect::POSTGRES.literal(&Some("NaN".into()), Kind::Float), "'NaN'");
+        assert_eq!(Dialect::POSTGRES.literal(&Some("-Infinity".into()), Kind::Float), "'-Infinity'");
     }
 
     #[test]
