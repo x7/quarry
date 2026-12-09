@@ -1,0 +1,423 @@
+use crate::model::{Browse, Cell, Edit, Filter, Kind, ObjRef, Op};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paging {
+    LimitOffset,
+    OffsetFetch,
+    LimitOnly,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Dialect {
+    pub open: char,
+    pub close: char,
+    pub paging: Paging,
+    pub backslash: bool,
+    pub ilike: bool,
+    pub dollar_quotes: bool,
+    pub transactions: bool,
+    pub server_sort: bool,
+}
+
+impl Dialect {
+    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true };
+    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
+    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
+    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true };
+    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
+    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true };
+    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false };
+    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false };
+    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true };
+
+    pub fn ident(&self, name: &str) -> String {
+        let doubled = format!("{}{}", self.close, self.close);
+        let body = name.replace(self.close, &doubled);
+
+        format!("{}{body}{}", self.open, self.close)
+    }
+
+    pub fn table(&self, obj: &ObjRef) -> String {
+        match &obj.schema {
+            Some(s) if !s.is_empty() => format!("{}.{}", self.ident(s), self.ident(&obj.name)),
+            _ => self.ident(&obj.name),
+        }
+    }
+
+    pub fn string(&self, value: &str) -> String {
+        let mut body = value.replace('\'', "''");
+        if self.backslash {
+            body = body.replace('\\', "\\\\");
+        }
+
+        format!("'{body}'")
+    }
+
+    pub fn literal(&self, value: &Cell, kind: Kind) -> String {
+        let v = match value {
+            Some(v) => v,
+            None => return "NULL".into(),
+        };
+
+        if kind.numeric() && v.trim().parse::<f64>().is_ok() {
+            return v.trim().to_string();
+        }
+
+        if kind.numeric() {
+            if let Some(b) = bool_literal(v) {
+                return pick_bit(&b);
+            }
+        }
+
+        if kind == Kind::Bool {
+            return bool_literal(v).unwrap_or_else(|| self.string(v));
+        }
+
+        self.string(v)
+    }
+
+    fn condition(&self, f: &Filter, kind: Kind) -> String {
+        let col = self.ident(&f.column);
+        let val = Some(f.value.clone());
+        let lit = self.literal(&val, kind);
+        let like = match self.ilike {
+            true => "ILIKE",
+            false => "LIKE",
+        };
+        let pattern = |pre: &str, post: &str| self.string(&format!("{pre}{}{post}", f.value));
+
+        match f.op {
+            Op::Eq => format!("{col} = {lit}"),
+            Op::Ne => format!("{col} <> {lit}"),
+            Op::Lt => format!("{col} < {lit}"),
+            Op::Gt => format!("{col} > {lit}"),
+            Op::Le => format!("{col} <= {lit}"),
+            Op::Ge => format!("{col} >= {lit}"),
+            Op::Contains => format!("{col} {like} {}", pattern("%", "%")),
+            Op::NotContains => format!("{col} NOT {like} {}", pattern("%", "%")),
+            Op::StartsWith => format!("{col} {like} {}", pattern("", "%")),
+            Op::In => {
+                let items: Vec<String> = f.value.split(',').map(|p| self.literal(&Some(p.trim().to_string()), kind)).collect();
+
+                format!("{col} IN ({})", items.join(", "))
+            }
+            Op::IsNull => format!("{col} IS NULL"),
+            Op::NotNull => format!("{col} IS NOT NULL"),
+        }
+    }
+
+    pub fn where_clause(&self, req: &Browse, kinds: &dyn Fn(&str) -> Kind) -> String {
+        let mut parts: Vec<String> = req.filters.iter().map(|f| self.condition(f, kinds(&f.column))).collect();
+        if !req.raw.trim().is_empty() {
+            parts.push(format!("({})", req.raw.trim()));
+        }
+
+        if parts.is_empty() {
+            return String::new();
+        }
+
+        format!(" WHERE {}", parts.join(" AND "))
+    }
+
+    pub fn select(&self, obj: &ObjRef, req: &Browse, kinds: &dyn Fn(&str) -> Kind) -> String {
+        let mut sql = format!("SELECT * FROM {}", self.table(obj));
+        sql.push_str(&self.where_clause(req, kinds));
+
+        let order: Vec<String> = req
+            .sort
+            .iter()
+            .map(|(c, asc)| {
+                let dir = match asc {
+                    true => "ASC",
+                    false => "DESC",
+                };
+
+                format!("{} {dir}", self.ident(c))
+            })
+            .collect();
+        if !order.is_empty() && self.server_sort {
+            sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+        }
+
+        let paging = match self.paging {
+            Paging::LimitOffset => format!(" LIMIT {} OFFSET {}", req.limit, req.offset),
+            Paging::OffsetFetch if order.is_empty() => format!(" ORDER BY (SELECT NULL) OFFSET {} ROWS FETCH NEXT {} ROWS ONLY", req.offset, req.limit),
+            Paging::OffsetFetch => format!(" OFFSET {} ROWS FETCH NEXT {} ROWS ONLY", req.offset, req.limit),
+            Paging::LimitOnly => format!(" LIMIT {}", req.limit + req.offset),
+        };
+        sql.push_str(&paging);
+
+        sql
+    }
+
+    pub fn count(&self, obj: &ObjRef, req: &Browse, kinds: &dyn Fn(&str) -> Kind) -> String {
+        format!("SELECT COUNT(*) FROM {}{}", self.table(obj), self.where_clause(req, kinds))
+    }
+
+    fn pairs(&self, items: &[(String, Cell)], kinds: &dyn Fn(&str) -> Kind, sep: &str) -> String {
+        let parts: Vec<String> = items
+            .iter()
+            .map(|(c, v)| {
+                let col = self.ident(c);
+                match v {
+                    None if sep == " AND " => format!("{col} IS NULL"),
+                    _ => format!("{col} = {}", self.literal(v, kinds(c))),
+                }
+            })
+            .collect();
+
+        parts.join(sep)
+    }
+
+    pub fn edit(&self, obj: &ObjRef, edit: &Edit, kinds: &dyn Fn(&str) -> Kind) -> String {
+        let table = self.table(obj);
+
+        match edit {
+            Edit::Update { key, set } => format!("UPDATE {table} SET {} WHERE {}", self.pairs(set, kinds, ", "), self.pairs(key, kinds, " AND ")),
+            Edit::Delete { key } => format!("DELETE FROM {table} WHERE {}", self.pairs(key, kinds, " AND ")),
+            Edit::Insert { values } => {
+                let cols: Vec<String> = values.iter().map(|(c, _)| self.ident(c)).collect();
+                let vals: Vec<String> = values.iter().map(|(c, v)| self.literal(v, kinds(c))).collect();
+                if cols.is_empty() {
+                    return format!("INSERT INTO {table} DEFAULT VALUES");
+                }
+
+                format!("INSERT INTO {table} ({}) VALUES ({})", cols.join(", "), vals.join(", "))
+            }
+        }
+    }
+
+    pub fn split(&self, src: &str) -> Vec<(usize, usize)> {
+        split_statements(src, self.dollar_quotes, self.backslash)
+    }
+}
+
+fn pick_bit(b: &str) -> String {
+    match b {
+        "TRUE" => "1".into(),
+        _ => "0".into(),
+    }
+}
+
+fn bool_literal(v: &str) -> Option<String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "1" | "yes" => Some("TRUE".into()),
+        "false" | "f" | "0" | "no" => Some("FALSE".into()),
+        _ => None,
+    }
+}
+
+struct Scanner<'a> {
+    b: &'a [u8],
+    pos: usize,
+    backslash: bool,
+}
+
+impl Scanner<'_> {
+    fn skip_quoted(&mut self, q: u8) {
+        self.pos += 1;
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            if self.backslash && c == b'\\' {
+                self.pos += 2;
+                continue;
+            }
+
+            self.pos += 1;
+            if c == q && self.b.get(self.pos) != Some(&q) {
+                return;
+            }
+
+            if c == q {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_until(&mut self, end: &[u8]) {
+        while self.pos < self.b.len() && !self.b[self.pos..].starts_with(end) {
+            self.pos += 1;
+        }
+
+        self.pos = (self.pos + end.len()).min(self.b.len());
+    }
+
+    fn dollar_tag(&self) -> Option<Vec<u8>> {
+        let rest = &self.b[self.pos + 1..];
+        let end = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))?;
+        if rest[end] != b'$' || rest.first().is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+
+        Some(self.b[self.pos..self.pos + end + 2].to_vec())
+    }
+}
+
+pub fn split_statements(src: &str, dollar: bool, backslash: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut sc = Scanner { b: src.as_bytes(), pos: 0, backslash };
+    let mut start = 0;
+
+    while sc.pos < sc.b.len() {
+        let c = sc.b[sc.pos];
+        let next = sc.b.get(sc.pos + 1).copied();
+        match (c, next) {
+            (b'\'', _) | (b'"', _) | (b'`', _) => sc.skip_quoted(c),
+            (b'-', Some(b'-')) | (b'#', _) if c == b'-' || backslash => sc.skip_until(b"\n"),
+            (b'/', Some(b'*')) => sc.skip_until(b"*/"),
+            (b'$', _) if dollar => skip_dollar(&mut sc),
+            (b';', _) => {
+                push_range(src, start, sc.pos, &mut out);
+                sc.pos += 1;
+                start = sc.pos;
+            }
+            _ => sc.pos += 1,
+        }
+    }
+
+    push_range(src, start, src.len(), &mut out);
+
+    out
+}
+
+fn skip_dollar(sc: &mut Scanner) {
+    match sc.dollar_tag() {
+        Some(tag) => {
+            sc.pos += tag.len();
+            sc.skip_until(&tag);
+        }
+        None => sc.pos += 1,
+    }
+}
+
+fn push_range(src: &str, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let text = &src[start..end];
+    if strip_comments(text).trim().is_empty() {
+        return;
+    }
+
+    let lead = text.len() - text.trim_start().len();
+    let trail = text.len() - text.trim_end().len();
+    out.push((start + lead, end - trail));
+}
+
+pub fn strip_comments(text: &str) -> String {
+    let mut ret = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("--") || t.starts_with('#') {
+            continue;
+        }
+
+        ret.push_str(line);
+        ret.push('\n');
+    }
+
+    ret
+}
+
+pub fn statement_at(src: &str, ranges: &[(usize, usize)], cursor: usize) -> Option<(usize, usize)> {
+    let mut best = None;
+    for (s, e) in ranges {
+        if cursor >= *s && cursor <= *e + 1 {
+            return Some((*s, *e));
+        }
+
+        if *e < cursor {
+            best = Some((*s, *e));
+        }
+    }
+
+    best.or_else(|| ranges.first().copied()).filter(|(s, e)| s < e && *e <= src.len())
+}
+
+pub fn first_word(sql: &str) -> String {
+    let stripped = strip_comments(sql);
+    let mut text = stripped.trim_start();
+    while text.starts_with("/*") {
+        text = text.find("*/").map(|i| text[i + 2..].trim_start()).unwrap_or("");
+    }
+
+    text.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase()
+}
+
+pub fn returns_rows(sql: &str) -> bool {
+    matches!(
+        first_word(sql).as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA" | "VALUES" | "TABLE" | "EXISTS" | "SUMMARIZE" | "FROM" | "CALL"
+    )
+}
+
+pub fn is_write(sql: &str) -> bool {
+    matches!(
+        first_word(sql).as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "REPLACE" | "MERGE" | "GRANT" | "REVOKE" | "RENAME" | "UPSERT" | "COPY" | "VACUUM" | "SET"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(src: &str, d: Dialect) -> Vec<&str> {
+        d.split(src).into_iter().map(|(s, e)| &src[s..e]).collect()
+    }
+
+    #[test]
+    fn splits_basic() {
+        let src = "select 1; select ';' ;\n-- only comment;\nselect $$a;b$$; select $x$ ; $x$";
+        assert_eq!(parts(src, Dialect::POSTGRES), vec!["select 1", "select ';'", "-- only comment;\nselect $$a;b$$", "select $x$ ; $x$"]);
+    }
+
+    #[test]
+    fn splits_mysql_backslash() {
+        let src = "select 'a\\';b'; select 2";
+        assert_eq!(parts(src, Dialect::MYSQL), vec!["select 'a\\';b'", "select 2"]);
+    }
+
+    #[test]
+    fn quoting() {
+        let d = Dialect::MSSQL;
+        assert_eq!(d.ident("a]b"), "[a]]b]");
+        assert_eq!(Dialect::MYSQL.string("it's \\"), "'it''s \\\\'");
+        assert_eq!(Dialect::POSTGRES.literal(&Some("12".into()), Kind::Int), "12");
+        assert_eq!(Dialect::POSTGRES.literal(&Some("x1".into()), Kind::Int), "'x1'");
+        assert_eq!(Dialect::POSTGRES.literal(&None, Kind::Text), "NULL");
+    }
+
+    #[test]
+    fn select_builder() {
+        let obj = ObjRef::new(Some("public"), "users", crate::model::ObjKind::Table);
+        let req = Browse {
+            limit: 50,
+            offset: 100,
+            sort: vec![("id".into(), false)],
+            filters: vec![Filter { column: "name".into(), op: Op::Contains, value: "jo".into() }],
+            raw: String::new(),
+        };
+        let sql = Dialect::POSTGRES.select(&obj, &req, &|_| Kind::Text);
+        assert_eq!(sql, "SELECT * FROM \"public\".\"users\" WHERE \"name\" ILIKE '%jo%' ORDER BY \"id\" DESC LIMIT 50 OFFSET 100");
+        let ms = Dialect::MSSQL.select(&obj, &Browse { limit: 10, ..Default::default() }, &|_| Kind::Text);
+        assert_eq!(ms, "SELECT * FROM [public].[users] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY");
+    }
+
+    #[test]
+    fn edits() {
+        let obj = ObjRef::new(None, "t", crate::model::ObjKind::Table);
+        let kinds = |c: &str| match c {
+            "id" => Kind::Int,
+            _ => Kind::Text,
+        };
+        let up = Edit::Update { key: vec![("id".into(), Some("3".into()))], set: vec![("name".into(), None)] };
+        assert_eq!(Dialect::SQLITE.edit(&obj, &up, &kinds), "UPDATE \"t\" SET \"name\" = NULL WHERE \"id\" = 3");
+        let ins = Edit::Insert { values: vec![("id".into(), Some("4".into())), ("name".into(), Some("o'k".into()))] };
+        assert_eq!(Dialect::SQLITE.edit(&obj, &ins, &kinds), "INSERT INTO \"t\" (\"id\", \"name\") VALUES (4, 'o''k')");
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(first_word("  -- hi\n /* x */ select 1"), "SELECT");
+        assert!(returns_rows("with a as (select 1) select * from a"));
+        assert!(is_write("update t set a=1"));
+    }
+}
