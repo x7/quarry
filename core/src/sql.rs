@@ -17,18 +17,19 @@ pub struct Dialect {
     pub dollar_quotes: bool,
     pub transactions: bool,
     pub server_sort: bool,
+    pub text_cast: Option<&'static str>,
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true };
-    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
-    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
-    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true };
-    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true };
-    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true };
-    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false };
-    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false };
-    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true };
+    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT") };
+    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
+    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
+    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR") };
+    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
+    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String") };
+    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None };
+    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None };
+    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None };
 
     pub fn ident(&self, name: &str) -> String {
         let doubled = format!("{}{}", self.close, self.close);
@@ -85,6 +86,10 @@ impl Dialect {
             false => "LIKE",
         };
         let pattern = |pre: &str, post: &str| self.string(&format!("{pre}{}{post}", f.value));
+        let as_text = match self.text_cast {
+            Some(t) if kind != Kind::Text => format!("CAST({col} AS {t})"),
+            _ => col.clone(),
+        };
 
         match f.op {
             Op::Eq => format!("{col} = {lit}"),
@@ -93,9 +98,9 @@ impl Dialect {
             Op::Gt => format!("{col} > {lit}"),
             Op::Le => format!("{col} <= {lit}"),
             Op::Ge => format!("{col} >= {lit}"),
-            Op::Contains => format!("{col} {like} {}", pattern("%", "%")),
-            Op::NotContains => format!("{col} NOT {like} {}", pattern("%", "%")),
-            Op::StartsWith => format!("{col} {like} {}", pattern("", "%")),
+            Op::Contains => format!("{as_text} {like} {}", pattern("%", "%")),
+            Op::NotContains => format!("{as_text} NOT {like} {}", pattern("%", "%")),
+            Op::StartsWith => format!("{as_text} {like} {}", pattern("", "%")),
             Op::In => {
                 let items: Vec<String> = f.value.split(',').map(|p| self.literal(&Some(p.trim().to_string()), kind)).collect();
 
@@ -399,6 +404,10 @@ mod tests {
         };
         let sql = Dialect::POSTGRES.select(&obj, &req, &|_| Kind::Text);
         assert_eq!(sql, "SELECT * FROM \"public\".\"users\" WHERE \"name\" ILIKE '%jo%' ORDER BY \"id\" DESC LIMIT 50 OFFSET 100");
+        let num = Browse { filters: vec![Filter { column: "id".into(), op: Op::StartsWith, value: "4".into() }], ..Default::default() };
+        let cast = Dialect::POSTGRES.where_clause(&num, &|_| Kind::Int);
+        assert_eq!(cast, " WHERE CAST(\"id\" AS TEXT) ILIKE '4%'");
+        assert_eq!(Dialect::MYSQL.where_clause(&num, &|_| Kind::Int), " WHERE `id` LIKE '4%'");
         let ms = Dialect::MSSQL.select(&obj, &Browse { limit: 10, ..Default::default() }, &|_| Kind::Text);
         assert_eq!(ms, "SELECT * FROM [public].[users] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY");
     }
