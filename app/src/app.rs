@@ -494,7 +494,7 @@ impl App {
         }
 
         let read_only = self.session(sid).map(|s| s.cfg.read_only).unwrap_or(false);
-        if read_only && quarry_core::sql::is_write(&sql) {
+        if read_only && quarry_core::sql::has_write(&sql, d.dialect()) {
             self.toast("This connection is read-only", true);
 
             return;

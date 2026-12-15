@@ -360,6 +360,13 @@ pub fn is_write(sql: &str) -> bool {
     )
 }
 
+pub fn has_write(src: &str, dialect: Option<Dialect>) -> bool {
+    match dialect {
+        Some(d) => d.split(src).into_iter().any(|(s, e)| is_write(&src[s..e])),
+        None => is_write(src),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +437,13 @@ mod tests {
         assert_eq!(first_word("  -- hi\n /* x */ select 1"), "SELECT");
         assert!(returns_rows("with a as (select 1) select * from a"));
         assert!(is_write("update t set a=1"));
+    }
+
+    #[test]
+    fn writes_later_in_script() {
+        assert!(has_write("select 1;\ndrop table users", Some(Dialect::POSTGRES)));
+        assert!(has_write("-- hi\nselect 1; delete from t", Some(Dialect::MYSQL)));
+        assert!(!has_write("select ';drop'; select 2", Some(Dialect::POSTGRES)));
+        assert!(has_write("SET k v", None));
     }
 }
