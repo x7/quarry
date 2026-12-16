@@ -1,12 +1,26 @@
+const HEX_MAX: usize = 4096;
+
 pub fn hex(bytes: &[u8]) -> String {
-    let max = 4096;
     let mut out = String::from("0x");
-    out.push_str(&hex::encode(&bytes[..bytes.len().min(max)]));
-    if bytes.len() > max {
+    out.push_str(&hex::encode(&bytes[..bytes.len().min(HEX_MAX)]));
+    if bytes.len() > HEX_MAX {
         out.push('…');
     }
 
     out
+}
+
+pub fn hex_digits(text: &str) -> Option<&str> {
+    let digits = text.strip_prefix("0x")?;
+    let valid = digits.len() % 2 == 0 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+
+    valid.then_some(digits)
+}
+
+pub fn is_clipped(cell: &Option<String>) -> bool {
+    let digits = cell.as_deref().and_then(|v| v.strip_suffix('…')).and_then(hex_digits);
+
+    digits.is_some_and(|d| d.len() == HEX_MAX * 2)
 }
 
 pub fn text_or_hex(bytes: &[u8]) -> String {
@@ -169,5 +183,9 @@ mod tests {
     fn hexes() {
         assert_eq!(text_or_hex(&[0, 255]), "0x00ff");
         assert_eq!(text_or_hex(b"hi"), "hi");
+        assert_eq!(hex_digits("0x00ff"), Some("00ff"));
+        assert_eq!(hex_digits("0x0"), None);
+        assert!(is_clipped(&Some(hex(&[1; 4097]))));
+        assert!(!is_clipped(&Some(hex(&[1; 4096]))));
     }
 }

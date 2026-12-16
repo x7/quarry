@@ -594,6 +594,12 @@ impl App {
         };
         let block = crate::export::block(&out, None);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("csv").to_ascii_lowercase();
+        if ext == "sql" && block.rows.iter().flatten().any(quarry_core::value::is_clipped) {
+            self.toast("Some binary values are over 4 KB and can't be exported as SQL", true);
+
+            return;
+        }
+
         let dialect = self.driver(sid).and_then(|d| d.dialect()).unwrap_or(quarry_core::Dialect::POSTGRES);
         let body = match ext.as_str() {
             "json" => crate::export::json(&block),

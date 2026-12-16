@@ -8,7 +8,7 @@ pub mod value;
 
 use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
@@ -162,6 +162,10 @@ impl<C: SqlConn + 'static> Driver for SqlDriver<C> {
     }
 
     async fn apply(&self, obj: &ObjRef, edits: &[Edit], st: &Structure) -> Result<u64> {
+        if let Some((col, _)) = edits.iter().flat_map(Edit::cells).find(|(_, v)| value::is_clipped(v)) {
+            bail!("{col} holds more than 4 KB of binary data, which is too long to save from here");
+        }
+
         let kinds = kinds_of(st);
         let mut stmts: Vec<String> = edits.iter().map(|e| self.dialect.edit(obj, e, &kinds)).collect();
         let tx = self.catalog.transaction();

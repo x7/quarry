@@ -1,4 +1,5 @@
 use crate::model::{Browse, Cell, Edit, Filter, Kind, ObjRef, Op};
+use crate::value::hex_digits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paging {
@@ -18,18 +19,19 @@ pub struct Dialect {
     pub transactions: bool,
     pub server_sort: bool,
     pub text_cast: Option<&'static str>,
+    pub bytes: Option<(&'static str, &'static str)>,
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT") };
-    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
-    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
-    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR") };
-    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None };
-    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String") };
-    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None };
-    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None };
-    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None };
+    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT"), bytes: None };
+    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR"), bytes: Some(("unhex('", "')")) };
+    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("0x", "")) };
+    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String"), bytes: None };
+    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: Some(("0x", "")) };
+    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: None };
+    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None, bytes: None };
 
     pub fn ident(&self, name: &str) -> String {
         let doubled = format!("{}{}", self.close, self.close);
@@ -59,6 +61,10 @@ impl Dialect {
             Some(v) => v,
             None => return "NULL".into(),
         };
+
+        if let (Kind::Binary, Some((pre, post)), Some(digits)) = (kind, self.bytes, hex_digits(v)) {
+            return format!("{pre}{digits}{post}");
+        }
 
         if kind.numeric() && v.trim().parse::<f64>().is_ok_and(f64::is_finite) {
             return v.trim().to_string();
@@ -397,6 +403,18 @@ mod tests {
         assert_eq!(Dialect::POSTGRES.literal(&None, Kind::Text), "NULL");
         assert_eq!(Dialect::POSTGRES.literal(&Some("NaN".into()), Kind::Float), "'NaN'");
         assert_eq!(Dialect::POSTGRES.literal(&Some("-Infinity".into()), Kind::Float), "'-Infinity'");
+    }
+
+    #[test]
+    fn binary_literals() {
+        let lit = |d: Dialect, v: &str, kind: Kind| d.literal(&Some(v.into()), kind);
+        assert_eq!(lit(Dialect::MYSQL, "0x00ff", Kind::Binary), "X'00ff'");
+        assert_eq!(lit(Dialect::SQLITE, "0x", Kind::Binary), "X''");
+        assert_eq!(lit(Dialect::DUCKDB, "0x00ff", Kind::Binary), "unhex('00ff')");
+        assert_eq!(lit(Dialect::MSSQL, "0x00ff", Kind::Binary), "0x00ff");
+        assert_eq!(lit(Dialect::POSTGRES, "\\x00ff", Kind::Binary), "'\\x00ff'");
+        assert_eq!(lit(Dialect::MYSQL, "0xhello", Kind::Binary), "'0xhello'");
+        assert_eq!(lit(Dialect::MYSQL, "0x00ff", Kind::Text), "'0x00ff'");
     }
 
     #[test]

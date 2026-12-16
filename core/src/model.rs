@@ -308,3 +308,15 @@ pub enum Edit {
     Insert { values: Vec<(String, Cell)> },
     Delete { key: Vec<(String, Cell)> },
 }
+
+impl Edit {
+    pub fn cells(&self) -> impl Iterator<Item = &(String, Cell)> {
+        let (first, second): (&[_], &[_]) = match self {
+            Edit::Update { key, set } => (key, set),
+            Edit::Insert { values } => (values, &[]),
+            Edit::Delete { key } => (key, &[]),
+        };
+
+        first.iter().chain(second)
+    }
+}
