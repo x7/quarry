@@ -41,13 +41,21 @@ cargo test -p quarry-core
 cargo run -p quarry-core --example smoke -- <scratch dir> [engine names...]
 ```
 
+## Install
+
+Download the [latest build](https://github.com/x7/quarry/releases/latest).
+
+- **Windows:** unpack `quarry-windows.zip` and run `quarry.exe`.
+- **macOS:** unpack `quarry-macos.zip` and move `Quarry.app` to Applications. It runs on Apple silicon and Intel. The app isn't notarized, so macOS will ask you to allow it in Privacy & Security the first time.
+- **Linux (x86-64):** unpack `quarry-linux.tar.gz` and run `quarry`, or `install.sh` to add it to your app menu.
+
 ## Building
 
 ```
 cargo run --release -p quarry
 ```
 
-Connections are stored in `~/.config/quarry/quarry.json` (override with `QUARRY_HOME`).
+Connections are stored in `~/.config/quarry/quarry.json` on Linux, `%AppData%\quarry` on Windows and `~/Library/Application Support/quarry` on macOS (override with `QUARRY_HOME`).
 
 ## Shortcuts
 

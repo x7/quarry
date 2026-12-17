@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Quarry
+Comment=Database client
+Exec=quarry
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=quarry

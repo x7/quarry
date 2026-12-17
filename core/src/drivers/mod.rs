@@ -43,8 +43,8 @@ pub async fn checked_json(resp: reqwest::Response) -> Result<serde_json::Value> 
 
 pub fn expand(path: &str) -> String {
     let p = path.trim();
-    match (p.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+    match (p.strip_prefix("~/").or(p.strip_prefix("~\\")), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => p.to_string(),
     }
 }

@@ -1,3 +1,5 @@
 /target
 *.sqlite
 *.duckdb
+/dist
+/out
