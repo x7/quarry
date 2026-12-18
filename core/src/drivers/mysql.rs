@@ -4,7 +4,7 @@ use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, SslOpts, Value};
 
-use crate::engine::ConnConfig;
+use crate::engine::{ConnConfig, Engine};
 use crate::model::{Column, Output};
 use crate::value::{hex, text_or_hex};
 use crate::{SqlConn, catalog, sql::Dialect};
@@ -28,6 +28,10 @@ pub async fn connect(cfg: &ConnConfig) -> Result<Box<dyn crate::Driver>> {
 
     if !cfg.database.is_empty() {
         opts = opts.db_name(Some(cfg.database.clone()));
+    }
+
+    if cfg.read_only && matches!(cfg.engine, Engine::MySql | Engine::MariaDb) {
+        opts = opts.init(vec!["SET SESSION TRANSACTION READ ONLY"]);
     }
 
     if cfg.tls {

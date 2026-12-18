@@ -360,9 +360,14 @@ pub fn returns_rows(sql: &str) -> bool {
 }
 
 pub fn is_write(sql: &str) -> bool {
+    let words = strip_comments(sql).split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    if words.contains("READ WRITE") {
+        return true;
+    }
+
     matches!(
         first_word(sql).as_str(),
-        "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "REPLACE" | "MERGE" | "GRANT" | "REVOKE" | "RENAME" | "UPSERT" | "COPY" | "VACUUM" | "SET"
+        "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "REPLACE" | "MERGE" | "GRANT" | "REVOKE" | "RENAME" | "UPSERT" | "COPY" | "VACUUM" | "SET" | "RESET"
     )
 }
 
@@ -463,5 +468,9 @@ mod tests {
         assert!(has_write("-- hi\nselect 1; delete from t", Some(Dialect::MYSQL)));
         assert!(!has_write("select ';drop'; select 2", Some(Dialect::POSTGRES)));
         assert!(has_write("SET k v", None));
+        assert!(has_write("select 1; begin read  write; select 2", Some(Dialect::POSTGRES)));
+        assert!(has_write("START TRANSACTION READ WRITE", Some(Dialect::MYSQL)));
+        assert!(has_write("reset all", Some(Dialect::POSTGRES)));
+        assert!(!has_write("begin read only; select 1", Some(Dialect::POSTGRES)));
     }
 }

@@ -28,6 +28,10 @@ pub async fn connect(cfg: &ConnConfig) -> Result<Box<dyn crate::Driver>> {
         pc.password(&cfg.password);
     }
 
+    if cfg.read_only && cfg.engine != Engine::Redshift {
+        pc.options("-c default_transaction_read_only=on");
+    }
+
     let client = match cfg.tls {
         true => {
             pc.ssl_mode(tokio_postgres::config::SslMode::Require);
