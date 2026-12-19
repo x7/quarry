@@ -14,6 +14,7 @@ pub struct Dialect {
     pub close: char,
     pub paging: Paging,
     pub backslash: bool,
+    pub dash_space: bool,
     pub ilike: bool,
     pub dollar_quotes: bool,
     pub transactions: bool,
@@ -23,15 +24,15 @@ pub struct Dialect {
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT"), bytes: None };
-    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
-    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
-    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR"), bytes: Some(("unhex('", "')")) };
-    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("0x", "")) };
-    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String"), bytes: None };
-    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: Some(("0x", "")) };
-    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: None };
-    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None, bytes: None };
+    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT"), bytes: None };
+    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR"), bytes: Some(("unhex('", "')")) };
+    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("0x", "")) };
+    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: false, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String"), bytes: None };
+    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: Some(("0x", "")) };
+    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: None };
+    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None, bytes: None };
 
     pub fn ident(&self, name: &str) -> String {
         let doubled = format!("{}{}", self.close, self.close);
@@ -199,7 +200,7 @@ impl Dialect {
     }
 
     pub fn split(&self, src: &str) -> Vec<(usize, usize)> {
-        split_statements(src, self.dollar_quotes, self.backslash)
+        split_with(src, self.dollar_quotes, self.backslash, self.dash_space)
     }
 }
 
@@ -265,6 +266,14 @@ impl Scanner<'_> {
 }
 
 pub fn split_statements(src: &str, dollar: bool, backslash: bool) -> Vec<(usize, usize)> {
+    split_with(src, dollar, backslash, false)
+}
+
+fn dash_comment(next: Option<u8>, dash_space: bool) -> bool {
+    !dash_space || next.is_none_or(|c| c <= b' ')
+}
+
+fn split_with(src: &str, dollar: bool, backslash: bool, dash_space: bool) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut sc = Scanner { b: src.as_bytes(), pos: 0, backslash };
     let mut start = 0;
@@ -274,7 +283,8 @@ pub fn split_statements(src: &str, dollar: bool, backslash: bool) -> Vec<(usize,
         let next = sc.b.get(sc.pos + 1).copied();
         match (c, next) {
             (b'\'', _) | (b'"', _) | (b'`', _) => sc.skip_quoted(c),
-            (b'-', Some(b'-')) | (b'#', _) if c == b'-' || backslash => sc.skip_until(b"\n"),
+            (b'-', Some(b'-')) if dash_comment(sc.b.get(sc.pos + 2).copied(), dash_space) => sc.skip_until(b"\n"),
+            (b'#', _) if backslash => sc.skip_until(b"\n"),
             (b'/', Some(b'*')) => sc.skip_until(b"*/"),
             (b'$', _) if dollar => skip_dollar(&mut sc),
             (b';', _) => {
@@ -472,5 +482,13 @@ mod tests {
         assert!(has_write("START TRANSACTION READ WRITE", Some(Dialect::MYSQL)));
         assert!(has_write("reset all", Some(Dialect::POSTGRES)));
         assert!(!has_write("begin read only; select 1", Some(Dialect::POSTGRES)));
+    }
+
+    #[test]
+    fn mysql_dash_needs_space() {
+        assert_eq!(parts("select 1--1; drop table t", Dialect::MYSQL), vec!["select 1--1", "drop table t"]);
+        assert!(has_write("select 1--1; drop table t", Some(Dialect::MYSQL)));
+        assert_eq!(parts("select 1 -- a; b\nselect 2;--\tc;\nselect 3", Dialect::MYSQL), vec!["select 1 -- a; b\nselect 2", "--\tc;\nselect 3"]);
+        assert_eq!(parts("select 1--x; y\nselect 2", Dialect::POSTGRES), vec!["select 1--x; y\nselect 2"]);
     }
 }
