@@ -79,7 +79,10 @@ fn copy_string(chars: &[char], start: usize, out: &mut String) -> usize {
     out.push('"');
     while i < chars.len() && chars[i] != q {
         if chars[i] == '\\' && i + 1 < chars.len() {
-            out.push(chars[i]);
+            if chars[i + 1] != '\'' {
+                out.push(chars[i]);
+            }
+
             out.push(chars[i + 1]);
             i += 2;
             continue;
@@ -171,6 +174,14 @@ mod tests {
         assert_eq!(v["name"], "jo\"e");
         assert_eq!(v["age"]["$gt"], 3);
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn relaxed_escaped_quote() {
+        let v: serde_json::Value = serde_json::from_str(&relaxed_json(r#"{name: 'O\'Brien', note: "say \"hi\"", path: 'a\\b'}"#)).unwrap();
+        assert_eq!(v["name"], "O'Brien");
+        assert_eq!(v["note"], "say \"hi\"");
+        assert_eq!(v["path"], "a\\b");
     }
 
     #[test]
