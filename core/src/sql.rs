@@ -15,6 +15,7 @@ pub struct Dialect {
     pub paging: Paging,
     pub backslash: bool,
     pub dash_space: bool,
+    pub bare_statements: bool,
     pub ilike: bool,
     pub dollar_quotes: bool,
     pub transactions: bool,
@@ -24,15 +25,15 @@ pub struct Dialect {
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT"), bytes: None };
-    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
-    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
-    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR"), bytes: Some(("unhex('", "')")) };
-    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("0x", "")) };
-    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: false, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String"), bytes: None };
-    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: Some(("0x", "")) };
-    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: None };
-    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None, bytes: None };
+    pub const POSTGRES: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, bare_statements: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("TEXT"), bytes: None };
+    pub const MYSQL: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: true, bare_statements: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const SQLITE: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, bare_statements: false, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("X'", "'")) };
+    pub const DUCKDB: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOffset, backslash: false, dash_space: false, bare_statements: false, ilike: true, dollar_quotes: true, transactions: true, server_sort: true, text_cast: Some("VARCHAR"), bytes: Some(("unhex('", "')")) };
+    pub const MSSQL: Dialect = Dialect { open: '[', close: ']', paging: Paging::OffsetFetch, backslash: false, dash_space: false, bare_statements: true, ilike: false, dollar_quotes: false, transactions: true, server_sort: true, text_cast: None, bytes: Some(("0x", "")) };
+    pub const CLICKHOUSE: Dialect = Dialect { open: '`', close: '`', paging: Paging::LimitOffset, backslash: true, dash_space: false, bare_statements: false, ilike: true, dollar_quotes: false, transactions: false, server_sort: true, text_cast: Some("String"), bytes: None };
+    pub const CQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, bare_statements: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: Some(("0x", "")) };
+    pub const PARTIQL: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, bare_statements: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: false, text_cast: None, bytes: None };
+    pub const ELASTIC: Dialect = Dialect { open: '"', close: '"', paging: Paging::LimitOnly, backslash: false, dash_space: false, bare_statements: false, ilike: false, dollar_quotes: false, transactions: false, server_sort: true, text_cast: None, bytes: None };
 
     pub fn ident(&self, name: &str) -> String {
         let doubled = format!("{}{}", self.close, self.close);
@@ -383,9 +384,37 @@ pub fn is_write(sql: &str) -> bool {
 
 pub fn has_write(src: &str, dialect: Option<Dialect>) -> bool {
     match dialect {
-        Some(d) => d.split(src).into_iter().any(|(s, e)| is_write(&src[s..e])),
+        Some(d) => d.split(src).into_iter().any(|(s, e)| is_write(&src[s..e]) || (d.bare_statements && has_write_word(&src[s..e]))),
         None => is_write(src),
     }
+}
+
+fn has_write_word(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut sc = Scanner { b, pos: 0, backslash: false };
+    while sc.pos < b.len() {
+        let c = b[sc.pos];
+        match (c, b.get(sc.pos + 1).copied()) {
+            (b'\'', _) | (b'"', _) => sc.skip_quoted(c),
+            (b'[', _) => sc.skip_quoted(b']'),
+            (b'-', Some(b'-')) => sc.skip_until(b"\n"),
+            (b'/', Some(b'*')) => sc.skip_until(b"*/"),
+            _ if c.is_ascii_alphabetic() || matches!(c, b'_' | b'@' | b'#') => {
+                let start = sc.pos;
+                while sc.pos < b.len() && (b[sc.pos].is_ascii_alphanumeric() || matches!(b[sc.pos], b'_' | b'@' | b'#' | b'$')) {
+                    sc.pos += 1;
+                }
+
+                let word = sql[start..sc.pos].to_ascii_uppercase();
+                if matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "GRANT" | "REVOKE" | "DENY") {
+                    return true;
+                }
+            }
+            _ => sc.pos += 1,
+        }
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -490,5 +519,15 @@ mod tests {
         assert!(has_write("select 1--1; drop table t", Some(Dialect::MYSQL)));
         assert_eq!(parts("select 1 -- a; b\nselect 2;--\tc;\nselect 3", Dialect::MYSQL), vec!["select 1 -- a; b\nselect 2", "--\tc;\nselect 3"]);
         assert_eq!(parts("select 1--x; y\nselect 2", Dialect::POSTGRES), vec!["select 1--x; y\nselect 2"]);
+    }
+
+    #[test]
+    fn sql_server_writes_without_semicolons() {
+        let d = Some(Dialect::MSSQL);
+        assert!(has_write("select 1\ndelete from t", d));
+        assert!(has_write("select * from a update t set x = 1", d));
+        assert!(has_write("with c as (select * from t) delete from c", d));
+        assert!(!has_write("select 'delete' as [update ]]x], \"insert\" from #delete where @drop = 1 -- alter\n/* create */", d));
+        assert!(!has_write("select 1\ndelete from t", Some(Dialect::POSTGRES)));
     }
 }
