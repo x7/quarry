@@ -31,6 +31,10 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    fn writes(&self, script: &str) -> bool {
+        sql::has_write(script, self.dialect())
+    }
+
     async fn run(&self, script: &str) -> Batch;
 
     async fn databases(&self) -> Result<Vec<String>> {

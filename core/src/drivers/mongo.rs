@@ -335,6 +335,45 @@ pub fn statements(script: &str) -> Vec<String> {
     out
 }
 
+pub fn writes(script: &str) -> bool {
+    statements(script).iter().any(|stmt| statement_writes(stmt))
+}
+
+fn statement_writes(stmt: &str) -> bool {
+    if stmt.trim_start().starts_with('{') {
+        return parse_doc(stmt).is_ok_and(|d| command_writes(&d));
+    }
+
+    let call = match parse_call(stmt) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let first = call.args.first().map(String::as_str).unwrap_or("");
+    match (call.target.is_empty(), call.method.as_str()) {
+        (true, "runCommand" | "adminCommand") => parse_doc(first).is_ok_and(|d| command_writes(&d)),
+        (true, "createCollection") => true,
+        (false, "aggregate") => parse_json(first).is_ok_and(|p| pipeline_writes(Some(&p))),
+        (false, "insertOne" | "insertMany" | "updateOne" | "updateMany" | "replaceOne" | "deleteOne" | "deleteMany" | "drop" | "createIndex") => true,
+        _ => false,
+    }
+}
+
+fn command_writes(cmd: &Document) -> bool {
+    let name = cmd.keys().next().map(|k| k.to_ascii_lowercase()).unwrap_or_default();
+    match name.as_str() {
+        "aggregate" => pipeline_writes(cmd.get("pipeline")),
+        "ping" | "hello" | "ismaster" | "buildinfo" | "dbstats" | "collstats" | "serverstatus" | "listcollections" | "listindexes" | "listdatabases" | "count" | "distinct" | "find" | "connectionstatus" | "hostinfo" | "getparameter" | "explain" | "datasize" | "usersinfo" | "rolesinfo" => false,
+        _ => true,
+    }
+}
+
+fn pipeline_writes(pipeline: Option<&Bson>) -> bool {
+    match pipeline {
+        Some(Bson::Array(stages)) => stages.iter().filter_map(Bson::as_document).any(|s| s.contains_key("$out") || s.contains_key("$merge")),
+        _ => false,
+    }
+}
+
 fn split_lines(text: &str) -> Vec<String> {
     split_top(text, '\n')
 }
@@ -538,6 +577,10 @@ impl Driver for Mongo {
         Engine::MongoDb
     }
 
+    fn writes(&self, script: &str) -> bool {
+        writes(script)
+    }
+
     async fn run(&self, script: &str) -> Batch {
         let mut batch = Batch::default();
         for stmt in statements(script) {
@@ -668,5 +711,19 @@ mod tests {
         let g = parse_call("db.getCollection('a.b').countDocuments()").unwrap();
         assert_eq!(g.target, "a.b");
         assert_eq!(statements("db.a.find()\ndb.b.insertOne({\n x: 1\n})").len(), 2);
+    }
+
+    #[test]
+    fn read_only_catches_writes() {
+        assert!(writes("db.users.find()\ndb.users.deleteMany({})"));
+        assert!(writes("db.users.drop()"));
+        assert!(writes("db.getCollection('a.b').updateOne({x: 1}, {$set: {x: 2}})"));
+        assert!(writes("db.createCollection('logs')"));
+        assert!(writes("db.users.aggregate([{$match: {}}, {$out: 'copy'}])"));
+        assert!(writes("db.runCommand({dropDatabase: 1})"));
+        assert!(writes("{delete: 'users', deletes: [{q: {}, limit: 0}]}"));
+        assert!(!writes("db.users.find({name: 'drop'}).sort({age: -1}); db.users.countDocuments()"));
+        assert!(!writes("db.users.aggregate([{$match: {a: '$out'}}])"));
+        assert!(!writes("show collections\ndb.stats()\ndb.runCommand({ping: 1})\n{listCollections: 1}"));
     }
 }
