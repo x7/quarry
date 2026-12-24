@@ -81,6 +81,60 @@ pub fn split_args(line: &str) -> Vec<String> {
     args
 }
 
+fn lines(script: &str) -> impl Iterator<Item = &str> {
+    script.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+}
+
+const READS: &[&str] = &[
+    "GET", "MGET", "GETRANGE", "SUBSTR", "STRLEN", "LCS", "GETBIT", "BITCOUNT", "BITPOS", "BITFIELD_RO", "PFCOUNT", "DIGEST",
+    "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HSTRLEN", "HRANDFIELD", "HSCAN", "HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME",
+    "LINDEX", "LLEN", "LPOS", "LRANGE",
+    "SCARD", "SDIFF", "SINTER", "SINTERCARD", "SISMEMBER", "SMEMBERS", "SMISMEMBER", "SRANDMEMBER", "SSCAN", "SUNION",
+    "ZCARD", "ZCOUNT", "ZDIFF", "ZINTER", "ZINTERCARD", "ZLEXCOUNT", "ZMSCORE", "ZRANDMEMBER", "ZRANGE", "ZRANGEBYLEX", "ZRANGEBYSCORE", "ZRANK", "ZREVRANGE", "ZREVRANGEBYLEX", "ZREVRANGEBYSCORE", "ZREVRANK", "ZSCAN", "ZSCORE", "ZUNION",
+    "XLEN", "XPENDING", "XRANGE", "XREAD", "XREVRANGE", "XINFO",
+    "GEODIST", "GEOHASH", "GEOPOS", "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO", "GEOSEARCH",
+    "KEYS", "SCAN", "EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "OBJECT", "DUMP", "RANDOMKEY", "DBSIZE", "SORT_RO", "TOUCH",
+    "EVAL_RO", "EVALSHA_RO", "FCALL_RO", "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+    "PING", "ECHO", "TIME", "INFO", "ROLE", "LASTSAVE", "LOLWUT", "COMMAND", "SELECT", "AUTH", "HELLO", "QUIT", "WAIT", "READONLY",
+    "PUBSUB", "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "SSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR",
+    "JSON.GET", "JSON.MGET", "JSON.TYPE", "JSON.ARRINDEX", "JSON.ARRLEN", "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.STRLEN", "JSON.RESP",
+    "FT.SEARCH", "FT.AGGREGATE", "FT.HYBRID", "FT.CURSOR", "FT.INFO", "FT._LIST", "FT.EXPLAIN", "FT.EXPLAINCLI", "FT.PROFILE", "FT.SPELLCHECK", "FT.TAGVALS", "FT.DICTDUMP", "FT.SYNDUMP", "FT.SUGGET", "FT.SUGLEN",
+    "TS.GET", "TS.MGET", "TS.RANGE", "TS.REVRANGE", "TS.MRANGE", "TS.MREVRANGE", "TS.INFO", "TS.QUERYINDEX",
+    "BF.EXISTS", "BF.MEXISTS", "BF.CARD", "BF.INFO", "CF.EXISTS", "CF.MEXISTS", "CF.COUNT", "CF.INFO", "CMS.QUERY", "CMS.INFO", "TOPK.QUERY", "TOPK.COUNT", "TOPK.LIST", "TOPK.INFO",
+    "TDIGEST.QUANTILE", "TDIGEST.CDF", "TDIGEST.RANK", "TDIGEST.REVRANK", "TDIGEST.BYRANK", "TDIGEST.BYREVRANK", "TDIGEST.MIN", "TDIGEST.MAX", "TDIGEST.TRIMMED_MEAN", "TDIGEST.INFO",
+    "VSIM", "VCARD", "VDIM", "VEMB", "VGETATTR", "VINFO", "VISMEMBER", "VLINKS", "VRANDMEMBER", "VRANGE",
+];
+
+pub fn writes(script: &str) -> bool {
+    lines(script).any(|l| command_writes(&split_args(l)))
+}
+
+fn command_writes(args: &[String]) -> bool {
+    let args: Vec<String> = args.iter().map(|a| a.to_ascii_uppercase()).collect();
+    let name = args.first().map(String::as_str).unwrap_or("");
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    let option = |words: &[&str]| args.iter().skip(2).any(|a| words.contains(&a.as_str()));
+
+    match (name, sub) {
+        ("SORT", _) => option(&["STORE"]),
+        ("GEORADIUS" | "GEORADIUSBYMEMBER", _) => option(&["STORE", "STOREDIST"]),
+        ("BITFIELD", _) => option(&["SET", "INCRBY"]),
+        ("ACL" | "CLIENT" | "CLUSTER" | "CONFIG" | "FUNCTION" | "LATENCY" | "MEMORY" | "MODULE" | "SCRIPT" | "SLOWLOG", "HELP") => false,
+        ("ACL", "LOG") => option(&["RESET"]),
+        ("ACL", "WHOAMI" | "LIST" | "USERS" | "GETUSER" | "CAT" | "DRYRUN" | "GENPASS") => false,
+        ("CLIENT", "LIST" | "INFO" | "ID" | "GETNAME" | "SETNAME" | "GETREDIR" | "TRACKINGINFO") => false,
+        ("CLUSTER", "INFO" | "NODES" | "SLOTS" | "SHARDS" | "LINKS" | "MYID" | "MYSHARDID" | "KEYSLOT" | "COUNTKEYSINSLOT" | "GETKEYSINSLOT" | "REPLICAS" | "SLAVES" | "COUNT-FAILURE-REPORTS") => false,
+        ("CONFIG", "GET") => false,
+        ("FUNCTION", "LIST" | "DUMP" | "STATS") => false,
+        ("LATENCY", "LATEST" | "HISTORY" | "HISTOGRAM" | "GRAPH" | "DOCTOR") => false,
+        ("MEMORY", "USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS") => false,
+        ("MODULE", "LIST") => false,
+        ("SCRIPT", "EXISTS") => false,
+        ("SLOWLOG", "GET" | "LEN") => false,
+        _ => !READS.contains(&name),
+    }
+}
+
 fn text(v: &Value) -> Option<String> {
     match v {
         Value::Nil => None,
@@ -233,9 +287,13 @@ impl Driver for Redis {
         Engine::Redis
     }
 
+    fn writes(&self, script: &str) -> bool {
+        writes(script)
+    }
+
     async fn run(&self, script: &str) -> Batch {
         let mut batch = Batch::default();
-        for line in script.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")) {
+        for line in lines(script) {
             let args = split_args(line);
             let t = Instant::now();
             match self.cmd(&args).await {
@@ -401,11 +459,27 @@ fn ttl_command(key: &str, ttl: Option<&str>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_args;
+    use super::{split_args, writes};
 
     #[test]
     fn args() {
         assert_eq!(split_args(r#"SET "a b" 'c\'d' e"#), vec!["SET", "a b", "c'd", "e"]);
         assert_eq!(split_args(r#"GET """#), vec!["GET", ""]);
+    }
+
+    #[test]
+    fn read_only_catches_writes() {
+        assert!(writes("DEL user:1"));
+        assert!(writes("flushall"));
+        assert!(writes("GET a\nSET a 1"));
+        assert!(writes("# note\n\"HSET\" h f v"));
+        assert!(writes("EVAL \"return redis.call('DEL', KEYS[1])\" 1 a"));
+        assert!(writes("SORT list BY nosort STORE out"));
+        assert!(writes("BITFIELD k INCRBY u8 0 1"));
+        assert!(writes("CONFIG SET maxmemory 1"));
+        assert!(writes("SCRIPT FLUSH"));
+        assert!(!writes("get a\n// DEL a\n# SET a 1\nHGETALL 'SET'\nSCAN 0 MATCH del*"));
+        assert!(!writes("SORT store ALPHA\nBITFIELD set GET u8 0"));
+        assert!(!writes("CONFIG GET maxmemory\nINFO\nMEMORY USAGE a\nJSON.GET doc $"));
     }
 }
