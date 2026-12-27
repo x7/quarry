@@ -262,10 +262,51 @@ pub fn statements(script: &str) -> Vec<String> {
     crate::sql::split_statements(script, false, false).into_iter().map(|(s, e)| script[s..e].to_string()).collect()
 }
 
+const READS: [&str; 19] = [
+    "_search", "_msearch", "_async_search", "_search_shards", "_knn_search", "_count", "_mget", "_explain", "_validate", "_analyze", "_field_caps", "_terms_enum",
+    "_termvectors", "_mtermvectors", "_rank_eval", "_eql", "_graph", "_mvt", "_pit",
+];
+const ROOT_READS: [&str; 3] = ["_sql", "_query", "_render"];
+
+pub fn writes(script: &str) -> bool {
+    statements(script).iter().any(|stmt| statement_writes(stmt))
+}
+
+fn statement_writes(stmt: &str) -> bool {
+    let mut parts = stmt.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    match method.as_str() {
+        "GET" | "HEAD" => false,
+        "POST" => !post_reads(parts.next().unwrap_or("/")),
+        m if METHODS.contains(&m) => true,
+        _ => crate::sql::is_write(stmt),
+    }
+}
+
+fn post_reads(path: &str) -> bool {
+    let url = match reqwest::Url::parse(&format!("http://es/{}", path.trim_start_matches('/'))) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+
+    match segments.as_slice() {
+        ["_cluster", "allocation", "explain"] | ["_scripts", "painless", "_execute"] | ["_ingest", .., "_simulate"] | ["_plugins", "_ppl", ..] => true,
+        ["_all", api, ..] => READS.contains(api),
+        [api, ..] if api.starts_with('_') => READS.contains(api) || ROOT_READS.contains(api),
+        [_, api, ..] => READS.contains(api),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl Driver for Elastic {
     fn engine(&self) -> Engine {
         Engine::Elasticsearch
+    }
+
+    fn writes(&self, script: &str) -> bool {
+        writes(script)
     }
 
     async fn run(&self, script: &str) -> Batch {
@@ -390,5 +431,31 @@ impl Driver for Elastic {
 
     fn editable(&self, _obj: &ObjRef, _st: &Structure) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_catches_writes() {
+        assert!(writes("POST /users/_delete_by_query\n{\"query\": {\"match_all\": {}}}"));
+        assert!(writes("post users/_doc\n{\"name\": \"a\"}"));
+        assert!(writes("PUT /users"));
+        assert!(writes("GET /_search\n\nPOST /users/_update/1?refresh=true\n{\"doc\": {}}"));
+        assert!(writes("select 1; DELETE /users"));
+        assert!(writes("POST /_bulk"));
+        assert!(writes("POST /_all/_delete_by_query"));
+        assert!(writes("POST /users/_doc/_search"));
+        assert!(writes("POST /_search/../users/_delete_by_query"));
+        assert!(writes("POST /users/_close?x=/_search"));
+        assert!(writes("POST /_aliases"));
+        assert!(writes("POST /_reindex"));
+        assert!(!writes("GET /users/_search\n{\"query\": {\"match\": {\"name\": \"DELETE\"}}}\nHEAD /users"));
+        assert!(!writes("POST /users/_search?size=5\n{\"query\": {\"match_all\": {}}}"));
+        assert!(!writes("POST _search/scroll\n{\"scroll_id\": \"x\"}\nPOST /_all/_count\nPOST /a,b*/_validate/query"));
+        assert!(!writes("POST /_sql?format=txt\n{\"query\": \"select 1\"}\nPOST /_ingest/pipeline/p/_simulate\nPOST /_analyze"));
+        assert!(!writes("select * from users where name = 'delete'"));
     }
 }
