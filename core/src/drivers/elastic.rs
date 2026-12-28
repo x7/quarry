@@ -218,6 +218,24 @@ impl Elastic {
     }
 }
 
+fn doc_path(index: &str, api: &str, id: &str) -> Result<String> {
+    if id == "." || id == ".." {
+        bail!("a document with the _id \"{id}\" can't be edited here");
+    }
+
+    let mut path = format!("/{index}/{api}/");
+    for b in id.bytes() {
+        match b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            true => path.push(b as char),
+            false => path.push_str(&format!("%{b:02X}")),
+        }
+    }
+
+    path.push_str("?refresh=true");
+
+    Ok(path)
+}
+
 fn sort_page_by_id(out: &mut Output, asc: bool) {
     let i = match out.col("_id") {
         Some(i) => i,
@@ -413,13 +431,13 @@ impl Driver for Elastic {
         let id_of = |key: &[(String, Cell)]| key.iter().find(|(k, _)| k == "_id").and_then(|(_, v)| v.clone()).unwrap_or_default();
         for e in edits {
             match e {
-                Edit::Update { key, set } => self.req(Method::POST, &format!("/{}/_update/{}?refresh=true", obj.name, id_of(key)), Some(json!({ "doc": doc(set) }))).await?,
-                Edit::Delete { key } => self.req(Method::DELETE, &format!("/{}/_doc/{}?refresh=true", obj.name, id_of(key)), None).await?,
+                Edit::Update { key, set } => self.req(Method::POST, &doc_path(&obj.name, "_update", &id_of(key))?, Some(json!({ "doc": doc(set) }))).await?,
+                Edit::Delete { key } => self.req(Method::DELETE, &doc_path(&obj.name, "_doc", &id_of(key))?, None).await?,
                 Edit::Insert { values } => {
                     let id = id_of(values);
                     let path = match id.is_empty() {
                         true => format!("/{}/_doc?refresh=true", obj.name),
-                        false => format!("/{}/_doc/{id}?refresh=true", obj.name),
+                        false => doc_path(&obj.name, "_doc", &id)?,
                     };
                     self.req(Method::POST, &path, Some(doc(values))).await?
                 }
@@ -436,7 +454,55 @@ impl Driver for Elastic {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    async fn request_line(edit: Edit) -> Option<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let es = Elastic {
+            http: http_client().unwrap(),
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            user: String::new(),
+            password: String::new(),
+            token: String::new(),
+        };
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+
+            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string()
+        });
+        let done = es.apply(&ObjRef::new(None, "users", ObjKind::Index), &[edit], &Structure::default()).await;
+        if done.is_err() {
+            server.abort();
+        }
+
+        server.await.ok()
+    }
+
+    #[tokio::test]
+    async fn edits_reach_the_right_document() {
+        let id = |v: &str| vec![("_id".to_string(), Some(v.to_string()))];
+        let set = vec![("name".to_string(), Some("zoe".to_string()))];
+        let delete = |v: &str| request_line(Edit::Delete { key: id(v) });
+
+        assert_eq!(delete("user#7").await.unwrap(), "DELETE /users/_doc/user%237?refresh=true HTTP/1.1");
+        assert_eq!(delete("a?b").await.unwrap(), "DELETE /users/_doc/a%3Fb?refresh=true HTTP/1.1");
+        assert_eq!(delete("x/../../orders").await.unwrap(), "DELETE /users/_doc/x%2F..%2F..%2Forders?refresh=true HTTP/1.1");
+        assert_eq!(delete("50% é").await.unwrap(), "DELETE /users/_doc/50%25%20%C3%A9?refresh=true HTTP/1.1");
+        assert_eq!(delete("aZ_9-x.y~").await.unwrap(), "DELETE /users/_doc/aZ_9-x.y~?refresh=true HTTP/1.1");
+        assert_eq!(delete("..").await, None);
+        assert_eq!(delete(".").await, None);
+
+        let update = Edit::Update { key: id("user#7"), set };
+        assert_eq!(request_line(update).await.unwrap(), "POST /users/_update/user%237?refresh=true HTTP/1.1");
+
+        let insert = Edit::Insert { values: id("https://a.b/c?d=1") };
+        assert_eq!(request_line(insert).await.unwrap(), "POST /users/_doc/https%3A%2F%2Fa.b%2Fc%3Fd%3D1?refresh=true HTTP/1.1");
+    }
 
     #[test]
     fn read_only_catches_writes() {
