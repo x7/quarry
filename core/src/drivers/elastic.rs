@@ -28,6 +28,23 @@ pub async fn connect(cfg: &ConnConfig) -> Result<Box<dyn Driver>> {
 }
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "DELETE", "HEAD"];
+const LINE_APIS: [&str; 2] = ["_bulk", "_msearch"];
+
+fn console_body(path: &str, text: &str) -> Result<(&'static str, String)> {
+    let text = crate::value::relaxed_json(text);
+    let route = path.split('?').next().unwrap_or("");
+    if !route.split('/').any(|s| LINE_APIS.contains(&s)) {
+        return Ok(("application/json", serde_json::from_str::<Value>(&text)?.to_string()));
+    }
+
+    let mut lines = String::new();
+    for v in serde_json::Deserializer::from_str(&text).into_iter::<Value>() {
+        lines.push_str(&v?.to_string());
+        lines.push('\n');
+    }
+
+    Ok(("application/x-ndjson", lines))
+}
 
 fn hits_output(resp: &Value, columns: &[String]) -> Output {
     let hits = resp["hits"]["hits"].as_array().cloned().unwrap_or_default();
@@ -154,6 +171,10 @@ fn query(req: &Browse, st: &Structure) -> Value {
 
 impl Elastic {
     async fn req(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.send(method, path, body.map(|b| ("application/json", b.to_string()))).await
+    }
+
+    async fn send(&self, method: Method, path: &str, body: Option<(&str, String)>) -> Result<Value> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
         let mut r = self.http.request(method, url);
         if !self.token.is_empty() {
@@ -164,8 +185,8 @@ impl Elastic {
             r = r.basic_auth(&self.user, Some(&self.password));
         }
 
-        if let Some(b) = body {
-            r = r.json(&b);
+        if let Some((kind, text)) = body {
+            r = r.header("Content-Type", kind).body(text);
         }
 
         let resp = r.send().await?;
@@ -187,9 +208,9 @@ impl Elastic {
         let path = parts.next().unwrap_or("/");
         let body = match body.trim().is_empty() {
             true => None,
-            false => Some(serde_json::from_str::<Value>(&crate::value::relaxed_json(body.trim()))?),
+            false => Some(console_body(path, body.trim())?),
         };
-        let resp = self.req(Method::from_bytes(method.as_bytes())?, path, body).await?;
+        let resp = self.send(Method::from_bytes(method.as_bytes())?, path, body).await?;
 
         Ok(response_output(resp))
     }
@@ -458,7 +479,7 @@ mod tests {
 
     use super::*;
 
-    async fn request_line(edit: Edit) -> Option<String> {
+    async fn capture() -> (Elastic, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let es = Elastic {
             http: http_client().unwrap(),
@@ -469,18 +490,43 @@ mod tests {
         };
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
+            let mut text = String::new();
+            loop {
+                let mut buf = [0; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                text.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                let len = |head: &str| head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                if n == 0 || text.split_once("\r\n\r\n").is_some_and(|(head, body)| body.len() >= len(head)) {
+                    break;
+                }
+            }
+
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
 
-            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string()
+            text
         });
+
+        (es, server)
+    }
+
+    async fn request_line(edit: Edit) -> Option<String> {
+        let (es, server) = capture().await;
         let done = es.apply(&ObjRef::new(None, "users", ObjKind::Index), &[edit], &Structure::default()).await;
         if done.is_err() {
             server.abort();
         }
 
-        server.await.ok()
+        Some(server.await.ok()?.lines().next()?.to_string())
+    }
+
+    async fn sent(script: &str) -> (Batch, String) {
+        let (es, server) = capture().await;
+        let batch = es.run(script).await;
+        if batch.error.is_some() {
+            server.abort();
+        }
+
+        (batch, server.await.unwrap_or_default())
     }
 
     #[tokio::test]
@@ -504,6 +550,26 @@ mod tests {
         assert_eq!(request_line(insert).await.unwrap(), "POST /users/_doc/https%3A%2F%2Fa.b%2Fc%3Fd%3D1?refresh=true HTTP/1.1");
     }
 
+    #[tokio::test]
+    async fn bulk_bodies() {
+        let (batch, text) = sent("POST /users/_bulk?refresh=true\n{ \"index\": { \"_id\": \"1\" } }\n{\n  name: 'zoe',\n  \"note\": \"a\\nb\"\n}\n{\"delete\": {\"_id\": \"2\"}}").await;
+        assert_eq!(batch.error, None);
+        assert!(text.to_ascii_lowercase().contains("content-type: application/x-ndjson\r\n"));
+        assert!(text.ends_with("\r\n\r\n{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"zoe\",\"note\":\"a\\nb\"}\n{\"delete\":{\"_id\":\"2\"}}\n"), "{text}");
+
+        let (batch, text) = sent("GET /_msearch\n{\"index\": \"users\"}\n{\"query\": {\"match_all\": {}}}\n").await;
+        assert_eq!(batch.error, None);
+        assert!(text.ends_with("\r\n\r\n{\"index\":\"users\"}\n{\"query\":{\"match_all\":{}}}\n"), "{text}");
+
+        let (batch, text) = sent("PUT /users/_doc/1\n{\"name\": \"zoe\"}").await;
+        assert_eq!(batch.error, None);
+        assert!(text.to_ascii_lowercase().contains("content-type: application/json\r\n"));
+        assert!(text.ends_with("\r\n\r\n{\"name\":\"zoe\"}"), "{text}");
+
+        let (batch, _) = sent("PUT /users/_doc/1\n{\"name\": \"zoe\"}\n{\"name\": \"amy\"}").await;
+        assert!(batch.error.is_some());
+    }
+
     #[test]
     fn read_only_catches_writes() {
         assert!(writes("POST /users/_delete_by_query\n{\"query\": {\"match_all\": {}}}"));
@@ -512,6 +578,7 @@ mod tests {
         assert!(writes("GET /_search\n\nPOST /users/_update/1?refresh=true\n{\"doc\": {}}"));
         assert!(writes("select 1; DELETE /users"));
         assert!(writes("POST /_bulk"));
+        assert!(writes("POST /users/_bulk\n{\"delete\": {\"_id\": \"1\"}}"));
         assert!(writes("POST /_all/_delete_by_query"));
         assert!(writes("POST /users/_doc/_search"));
         assert!(writes("POST /_search/../users/_delete_by_query"));
