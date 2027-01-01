@@ -389,32 +389,73 @@ pub fn has_write(src: &str, dialect: Option<Dialect>) -> bool {
     }
 }
 
-fn has_write_word(sql: &str) -> bool {
-    let b = sql.as_bytes();
-    let mut sc = Scanner { b, pos: 0, backslash: false };
-    while sc.pos < b.len() {
-        let c = b[sc.pos];
-        match (c, b.get(sc.pos + 1).copied()) {
-            (b'\'', _) | (b'"', _) => sc.skip_quoted(c),
-            (b'[', _) => sc.skip_quoted(b']'),
-            (b'-', Some(b'-')) => sc.skip_until(b"\n"),
-            (b'/', Some(b'*')) => sc.skip_until(b"*/"),
-            _ if c.is_ascii_alphabetic() || matches!(c, b'_' | b'@' | b'#') => {
-                let start = sc.pos;
-                while sc.pos < b.len() && (b[sc.pos].is_ascii_alphanumeric() || matches!(b[sc.pos], b'_' | b'@' | b'#' | b'$')) {
-                    sc.pos += 1;
-                }
+const TSQL_STARTS: [&str; 27] = [
+    "SELECT", "WITH", "DECLARE", "EXEC", "EXECUTE", "IF", "ELSE", "WHILE", "BEGIN", "END", "BREAK", "CONTINUE", "RETURN", "GOTO", "GO", "PRINT", "RAISERROR", "THROW", "WAITFOR",
+    "USE", "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "COMMIT", "ROLLBACK", "DBCC",
+];
 
-                let word = sql[start..sc.pos].to_ascii_uppercase();
-                if matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "GRANT" | "REVOKE" | "DENY") {
-                    return true;
-                }
+const TSQL_READ_PROCS: [&str; 24] = [
+    "SP_HELP", "SP_HELPTEXT", "SP_HELPINDEX", "SP_HELPCONSTRAINT", "SP_HELPTRIGGER", "SP_HELPSTATS", "SP_HELPDB", "SP_HELPFILE", "SP_HELPROLE", "SP_HELPROLEMEMBER", "SP_HELPUSER",
+    "SP_COLUMNS", "SP_TABLES", "SP_DATABASES", "SP_STORED_PROCEDURES", "SP_PKEYS", "SP_FKEYS", "SP_STATISTICS", "SP_DEPENDS", "SP_SPACEUSED", "SP_WHO", "SP_WHO2", "SP_LOCK",
+    "SP_DESCRIBE_FIRST_RESULT_SET",
+];
+
+fn tsql_tokens(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut sc = Scanner { b: sql.as_bytes(), pos: 0, backslash: false };
+    while let Some(c) = sql[sc.pos..].chars().next() {
+        let start = sc.pos;
+        match (c, sc.b.get(sc.pos + 1).copied()) {
+            ('\'', _) | ('"', _) => sc.skip_quoted(c as u8),
+            ('[', _) => sc.skip_quoted(b']'),
+            ('-', Some(b'-')) => {
+                sc.skip_until(b"\n");
+                continue;
             }
-            _ => sc.pos += 1,
+            ('/', Some(b'*')) => {
+                sc.skip_until(b"*/");
+                continue;
+            }
+            _ if c.is_alphabetic() || matches!(c, '_' | '@' | '#') => {
+                let rest = &sql[start..];
+                sc.pos += rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '@' | '#' | '$')).unwrap_or(rest.len());
+            }
+            _ => sc.pos += c.len_utf8(),
+        }
+
+        let token = sql[start..sc.pos].trim();
+        if !token.is_empty() {
+            out.push(token.to_uppercase());
         }
     }
 
-    false
+    out
+}
+
+fn has_write_word(sql: &str) -> bool {
+    let tokens = tsql_tokens(sql);
+    let at = |i: usize| tokens.get(i).map(String::as_str).unwrap_or("");
+    let reads = |i: usize| {
+        let i = if at(i) == "SYS" && at(i + 1) == "." { i + 2 } else { i };
+
+        TSQL_READ_PROCS.contains(&at(i)) && at(i + 1) != "."
+    };
+
+    let named = at(0).starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '#' | '[' | '"'));
+    if named && !TSQL_STARTS.contains(&at(0)) && !reads(0) {
+        return true;
+    }
+
+    tokens.iter().enumerate().any(|(i, word)| match word.as_str() {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "GRANT" | "REVOKE" | "DENY" => true,
+        "INTO" => !at(i + 1).starts_with(['#', '@']),
+        "EXEC" | "EXECUTE" => {
+            let target = if at(i + 2) == "=" { i + 3 } else { i + 1 };
+
+            at(target) != "AS" && !reads(target)
+        }
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -529,5 +570,46 @@ mod tests {
         assert!(has_write("with c as (select * from t) delete from c", d));
         assert!(!has_write("select 'delete' as [update ]]x], \"insert\" from #delete where @drop = 1 -- alter\n/* create */", d));
         assert!(!has_write("select 1\ndelete from t", Some(Dialect::POSTGRES)));
+    }
+
+    #[test]
+    fn sql_server_procedures_and_select_into() {
+        let d = Some(Dialect::MSSQL);
+        for sql in [
+            "EXEC dbo.purge_users",
+            "select 1\nexecute ('drop table t')",
+            "declare @rc int; exec @rc = sp_rename 'a', 'b'",
+            "exec @name",
+            "exec sp_help.purge",
+            "purge_users 30",
+            "select 1; dbo.purge_users",
+            "/* nightly */ [dbo].[purge_users]",
+            "sp_rename 'a', 'b'",
+            "sp_who exec purge_users",
+            "select * into backup from users",
+            "select * into /* #t */ [dbo].[backup] from users",
+        ] {
+            assert!(has_write(sql, d), "{sql}");
+        }
+
+        for sql in [
+            "exec sp_help 'users'",
+            "exec @rc = sys.sp_columns @table_name = 'users'",
+            "sp_helptext 'dbo.purge_users'",
+            "sp_who2",
+            "execute as user = 'sam'",
+            "select * into #recent from users select * from #recent",
+            "fetch next from c into @id",
+            "declare @n int = 1 select @n",
+            "if exists (select 1 from [exec]) print 'into'",
+            "(select 1) union (select 2)",
+            "with c as (select 1 as a) select * from c",
+            "select 1;\nGO",
+            "select\u{a0}[into], \"exec\" from caf\u{e9} -- exec x",
+        ] {
+            assert!(!has_write(sql, d), "{sql}");
+        }
+
+        assert!(!has_write("purge_users 30", Some(Dialect::POSTGRES)));
     }
 }
